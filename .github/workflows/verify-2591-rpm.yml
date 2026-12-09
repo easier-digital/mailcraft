@@ -1,0 +1,135 @@
+name: Verify MailCraft RPM on openSUSE and Fedora
+
+on:
+  push:
+    branches:
+      - verify/2591-rpm
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Download and verify the shipped v0.16.0 RPM
+        run: |
+          mkdir -p rpm-verification
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 \
+            -o rpm-verification/old.rpm \
+            https://github.com/UCSLabs/mailcraft/releases/download/v0.16.0/mailcraft-0.16.0-linux-x86_64.rpm
+          echo '0173e43d7d637e2c2d65c148ab6f94c4f29c4c723d14ab2257826a4a400ed545  rpm-verification/old.rpm' | sha256sum -c -
+      - name: Install build libraries and the repository's nFPM version
+        run: |
+          .github/scripts/apt-mirrors.sh
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 \
+            -o "$RUNNER_TEMP/nfpm.deb" \
+            https://github.com/goreleaser/nfpm/releases/download/v2.47.0/nfpm_2.47.0_amd64.deb
+          echo "3f1cf344bd0b57373ca55636a78c08b0491f7293d609a456a9ac3b0b150fda97  $RUNNER_TEMP/nfpm.deb" | sha256sum -c -
+          sudo dpkg -i "$RUNNER_TEMP/nfpm.deb"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.98.1
+      - name: Build the candidate x86-64 RPM
+        run: |
+          bash packaging/linux/package.sh --formats rpm
+          mv dist/release/mailcraft-*-linux-x86_64.rpm rpm-verification/fixed.rpm
+          sha256sum rpm-verification/*.rpm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: comparison-rpms
+          path: rpm-verification/*.rpm
+          if-no-files-found: error
+
+  install:
+    name: ${{ matrix.distro }} / ${{ matrix.rpm }} RPM
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: openSUSE Leap 16.0
+            image: docker.io/opensuse/leap:16.0
+            manager: zypper
+            rpm: old
+            expected: missing-dependencies
+          - distro: openSUSE Leap 16.0
+            image: docker.io/opensuse/leap:16.0
+            manager: zypper
+            rpm: fixed
+            expected: install
+          - distro: Fedora 44
+            image: docker.io/library/fedora:44
+            manager: dnf
+            rpm: old
+            expected: install
+          - distro: Fedora 44
+            image: docker.io/library/fedora:44
+            manager: dnf
+            rpm: fixed
+            expected: install
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: comparison-rpms
+          path: rpm-verification
+      - name: Inspect and install on a clean system
+        env:
+          IMAGE: ${{ matrix.image }}
+          MANAGER: ${{ matrix.manager }}
+          PACKAGE: ${{ matrix.rpm }}
+          EXPECTED: ${{ matrix.expected }}
+        run: |
+          set -o pipefail
+          docker pull "$IMAGE"
+          docker image inspect --format '{{json .RepoDigests}} {{.Architecture}}' "$IMAGE"
+          docker run --rm -i -v "$PWD/rpm-verification:/packages:ro" \
+            -e MANAGER -e PACKAGE -e EXPECTED "$IMAGE" bash -se <<'BASH' | tee rpm-install.log
+          cat /etc/os-release
+          package="/packages/$PACKAGE.rpm"
+          rpm -qp --qf 'Package: %{NAME} %{VERSION}-%{RELEASE} %{ARCH}\n' "$package"
+          test "$(rpm -qp --qf '%{ARCH}' "$package")" = x86_64
+          rpm -qp --requires "$package" | tee /tmp/requires
+          rpm -qp --recommends "$package" | tee /tmp/recommends
+          if [ "$PACKAGE" = fixed ]; then
+            grep -Fx 'libxkbcommon.so.0()(64bit)' /tmp/requires
+            grep -Fx 'libxkbcommon-x11.so.0()(64bit)' /tmp/requires
+            grep -Fx '(libvulkan.so.1()(64bit) or libEGL.so.1()(64bit))' /tmp/requires
+            for provide in libwayland-client.so.0 libX11.so.6 libXcursor.so.1 libXi.so.6 libXrandr.so.2; do
+              grep -Fx "$provide()(64bit)" /tmp/recommends
+            done
+          fi
+          if [ "$MANAGER" = zypper ]; then
+            zypper --non-interactive --gpg-auto-import-keys refresh
+            install=(zypper --non-interactive install --allow-unsigned-rpm "$package")
+          else
+            install=(dnf -y install "$package")
+          fi
+          status=0
+          "${install[@]}" > /tmp/rpm-install.log 2>&1 || status=$?
+          cat /tmp/rpm-install.log
+          if [ "$EXPECTED" = missing-dependencies ]; then
+            test "$status" -ne 0
+            grep -Ei "(nothing provides|requires|needed by).*libxkbcommon|libxkbcommon.*(needed|not provided)" /tmp/rpm-install.log
+            if rpm -q mailcraft; then exit 1; fi
+            echo "Reproduced the missing dependency in the released RPM"
+          else
+            test "$status" -eq 0
+            rpm -q mailcraft
+            mailcraft-cli --version
+          fi
+          BASH
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: rpm-install-${{ matrix.manager }}-${{ matrix.rpm }}
+          path: rpm-install.log
+          if-no-files-found: ignore
