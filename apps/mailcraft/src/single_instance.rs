@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mailcraft_engine::io::Format;
-use mailcraft_engine::mailbox_lock::{Lock, Taken, beside, lock};
+use mailcraft_engine::mailbox_lock::{Lock, Taken, beside, lock, lock_path, resolved};
 use serde_json::{Value, json};
 
 use crate::control_server::{keys_match, random_key, write_key_file};
@@ -92,7 +92,7 @@ pub struct Guard {
 /// The locks a window holds: the mailbox it has open, and any it is about to open or save to.
 #[derive(Default)]
 struct Held {
-    /// The mailbox the window has open (its whole path), and its lock: held, not read, the lock
+    /// The mailbox the window has open (by its lock file), and its lock: held, not read, the lock
     /// goes when the file is closed. No lock where the file system has none.
     open: Option<(PathBuf, Option<Lock>)>,
     /// Locks taken for mailboxes being opened or saved to, and the lock an old index worker
@@ -113,14 +113,14 @@ impl Claimer {
     /// MailCraft has it. A file whose lock can't be had for want of locks is guarded as at the
     /// start: not at all.
     pub fn claim(&self, path: &Path) -> bool {
-        let path = whole_path(path);
+        let identity = lock_identity(path);
         let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if held.open.as_ref().is_some_and(|(p, _)| *p == path) || held.claimed.iter().any(|(p, _)| *p == path) {
+        if held.open.as_ref().is_some_and(|(p, _)| *p == identity) || held.claimed.iter().any(|(p, _)| *p == identity) {
             return true;
         }
-        match lock(&path) {
+        match lock(path) {
             Ok(file) => {
-                held.claimed.push((path, file));
+                held.claimed.push((lock_identity(path), file));
                 true
             }
             Err(Taken) => false,
@@ -128,9 +128,11 @@ impl Claimer {
     }
 }
 
-/// `path` whole, as two spellings of one file are compared.
-fn whole_path(path: &Path) -> PathBuf {
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+/// The lock layer puts a linked mailbox's lock beside its target. Compare the lock file
+/// as the system spells it, including when the mailbox was opened through a linked folder.
+fn lock_identity(mailbox: &Path) -> PathBuf {
+    let path = lock_path(mailbox);
+    std::fs::canonicalize(&path).or_else(|_| std::path::absolute(&path)).unwrap_or(path)
 }
 
 impl Guard {
@@ -168,7 +170,7 @@ impl Guard {
     }
 
     pub fn follow_mailbox(&self, session: &mut mailcraft_engine::Session, ctx: &egui::Context) {
-        let retiring = session.retiring_word_index_mailbox().map(whole_path);
+        let retiring = session.retiring_word_index_mailbox().map(Path::to_path_buf);
         if retiring.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -180,33 +182,30 @@ impl Guard {
     /// one held and later starts are told of it, and then the one before is let go of. Locks taken
     /// for a mailbox the window didn't open (it couldn't be read, it was a copy, the owner changed
     /// their mind) are let go of too. Keep the lock named by `retiring` while its worker exits.
-    /// That path is already made absolute by the caller.
     fn follow(&self, now: Option<&Path>, retiring: Option<&Path>) {
         let mut held = self.held();
-        let now = now.map(whole_path);
-        if held.open.as_ref().map(|(p, _)| p) == now.as_ref() {
-            held.claimed.retain(|(path, _)| Some(path.as_path()) == retiring);
+        let identity = now.map(lock_identity);
+        let retiring = retiring.map(lock_identity);
+        if held.open.as_ref().map(|(p, _)| p) == identity.as_ref() {
+            held.claimed.retain(|(path, _)| Some(path) == retiring.as_ref());
             return;
         }
-        let taken = now.map(|path| match held.claimed.iter().position(|(p, _)| *p == path) {
-            Some(i) => {
-                let (_, file) = held.claimed.swap_remove(i);
-                (path, file)
-            }
+        let taken = now.zip(identity).map(|(path, identity)| match held.claimed.iter().position(|(p, _)| *p == identity) {
+            Some(i) => held.claimed.swap_remove(i),
             // Not asked for first: taken now if it can be (the window has it open already).
             None => {
-                let file = lock(&path).unwrap_or_else(|Taken| {
+                let file = lock(path).unwrap_or_else(|Taken| {
                     log::warn!("another MailCraft holds the lock of the mailbox this window now has open");
                     None
                 });
-                (path, file)
+                (lock_identity(path), file)
             }
         });
-        held.claimed.retain(|(path, _)| Some(path.as_path()) == retiring);
+        held.claimed.retain(|(path, _)| Some(path) == retiring.as_ref());
         // Later starts on the new one reach this window, and on the old one nobody.
-        let info = match (&taken, &held.told) {
-            (Some((path, _)), Some(told)) => {
-                let info = beside(&mailcraft_engine::mailbox_lock::resolved(path), "instance");
+        let info = match (now, &held.told) {
+            (Some(path), Some(told)) => {
+                let info = beside(&resolved(path), "instance");
                 match write_key_file(&info, told) {
                     Ok(()) => Some(info),
                     Err(e) => {
@@ -221,7 +220,7 @@ impl Guard {
             let _ = std::fs::remove_file(old);
         }
         // Keep the old lock only while the index worker can still write to that mailbox.
-        if let Some(old) = std::mem::replace(&mut held.open, taken).filter(|(path, _)| Some(path.as_path()) == retiring) {
+        if let Some(old) = std::mem::replace(&mut held.open, taken).filter(|(path, _)| Some(path) == retiring.as_ref()) {
             held.claimed.push(old);
         }
     }
@@ -239,14 +238,13 @@ pub fn start(mailbox: &Path, args: &[String]) -> Start {
 }
 
 pub(crate) fn start_within(mailbox: &Path, args: &[String], reach: Duration) -> Start {
-    let (lock_path, info_path) =
-        (mailcraft_engine::mailbox_lock::lock_path(mailbox), beside(&mailcraft_engine::mailbox_lock::resolved(mailbox), "instance"));
+    let (lock_path, info_path) = (lock_path(mailbox), beside(&resolved(mailbox), "instance"));
     if let Some(dir) = lock_path.parent() {
         let _ = mailcraft_engine::store::create_private_dir_all(dir);
     }
     match lock(mailbox) {
         Ok(Some(lock)) => Start::First(first(mailbox, lock, info_path)),
-        Err(Taken) => hand_over(&info_path, args, reach),
+        Err(Taken) => hand_over(mailbox, &info_path, args, reach),
         // Nowhere to keep a lock, or a file system without them: start as if alone, as before there
         // was a guard.
         Ok(None) => Start::First(unguarded(Some(mailbox))),
@@ -256,7 +254,7 @@ pub(crate) fn start_within(mailbox: &Path, args: &[String], reach: Duration) -> 
 /// A guard that holds no lock, of `mailbox` (when there is one) all the same, so that a window
 /// that moves from it to another file takes that one's lock.
 fn unguarded(mailbox: Option<&Path>) -> Guard {
-    let held = Held { open: mailbox.map(|m| (whole_path(m), None)), ..Default::default() };
+    let held = Held { open: mailbox.map(|m| (lock_identity(m), None)), ..Default::default() };
     Guard { held: Arc::new(Mutex::new(held)), rx: channel().1, wake: Default::default() }
 }
 
@@ -265,7 +263,7 @@ fn unguarded(mailbox: Option<&Path>) -> Guard {
 fn first(mailbox: &Path, lock: Lock, info_path: PathBuf) -> Guard {
     let (tx, rx) = channel();
     let wake: Arc<Mutex<Option<egui::Context>>> = Default::default();
-    let held = Held { open: Some((whole_path(mailbox), Some(lock))), ..Default::default() };
+    let held = Held { open: Some((lock_identity(mailbox), Some(lock))), ..Default::default() };
     let guard = Guard { held: Arc::new(Mutex::new(held)), rx, wake: wake.clone() };
     // A file left by a run that didn't end cleanly names a port nobody answers on.
     let _ = std::fs::remove_file(&info_path);
@@ -420,7 +418,7 @@ fn whole(arg: &str) -> String {
 }
 
 /// Give `args` to the instance `info_path` tells of, trying for as long as `reach`.
-pub(crate) fn hand_over(info_path: &Path, args: &[String], reach: Duration) -> Start {
+fn hand_over(mailbox: &Path, info_path: &Path, args: &[String], reach: Duration) -> Start {
     let args: Vec<String> = args.iter().map(|a| whole(a)).collect();
     let until = Instant::now() + reach;
     let mut why;
@@ -428,6 +426,10 @@ pub(crate) fn hand_over(info_path: &Path, args: &[String], reach: Duration) -> S
         match try_hand_over(info_path, &args) {
             Ok(()) => return Start::Handed,
             Err(e) => why = e,
+        }
+        // The previous window may have released the mailbox while we were trying to reach it.
+        if let Ok(Some(acquired)) = lock(mailbox) {
+            return Start::First(first(mailbox, acquired, info_path.to_path_buf()));
         }
         if Instant::now() >= until {
             return Start::Unreachable(why);

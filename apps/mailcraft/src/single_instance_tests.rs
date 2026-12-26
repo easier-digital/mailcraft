@@ -431,3 +431,56 @@ fn the_previous_mailbox_stays_locked_until_its_index_worker_exits() {
     assert!(previous_still_locked, "the window released the previous lock while the index worker was still running");
     assert!(previous_released, "the previous lock should be released after the worker exits");
 }
+
+#[test]
+fn a_launch_rechecks_the_lock_when_the_previous_mailbox_is_released() {
+    let previous = temp_mailbox("retry-released");
+    let current = previous.with_file_name("current.mailcraft");
+    let guard = first_of(start(&previous, &[]));
+    assert!(guard.claimer().claim(&current));
+    guard.follow(Some(&current), Some(&previous));
+    assert!(!beside(&previous, "instance").exists());
+    assert!(lock(&previous).is_err(), "the old mailbox is still locked");
+
+    let old = previous.clone();
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        guard.follow(Some(&current), None);
+        assert!(!beside(&old, "instance").exists());
+        guard.close();
+    });
+    let result = start_within(&previous, &[], Duration::from_secs(2));
+    other.join().unwrap();
+    let started = matches!(&result, Start::First(_));
+    if let Start::First(guard) = result {
+        guard.close();
+    }
+    let _ = std::fs::remove_dir_all(previous.parent().unwrap());
+    assert!(started, "startup should acquire the previous mailbox after its lock is released");
+}
+
+#[cfg(unix)]
+#[test]
+fn reopening_the_retained_mailbox_through_a_link_reuses_its_lock() {
+    let previous = temp_mailbox("retiring-alias");
+    std::fs::create_dir_all(previous.parent().unwrap()).unwrap();
+    std::fs::write(&previous, b"").unwrap();
+    let current = previous.with_file_name("current.mailcraft");
+    let alias = previous.with_file_name("alias.mailcraft");
+    std::os::unix::fs::symlink(&previous, &alias).unwrap();
+
+    let guard = first_of(start(&previous, &[]));
+    let claimer = guard.claimer();
+    assert!(claimer.claim(&current));
+    guard.follow(Some(&current), Some(&previous));
+    assert!(lock(&previous).is_err(), "other launches must still be excluded");
+    assert!(claimer.claim(&alias), "the same window should reuse the retained mailbox lock");
+    guard.follow(Some(&alias), Some(&previous));
+    assert!(lock(&previous).is_err(), "promotion keeps the existing lock held");
+    assert!(lock(&current).is_ok_and(|file| file.is_some()));
+    assert!(beside(&previous, "instance").exists(), "later starts can hand over");
+
+    guard.close();
+    drop((claimer, guard));
+    let _ = std::fs::remove_dir_all(previous.parent().unwrap());
+}
