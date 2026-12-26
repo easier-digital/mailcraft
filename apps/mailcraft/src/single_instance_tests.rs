@@ -19,7 +19,7 @@ fn file_beside(mailbox: &Path, name: &str) -> String {
 
 fn first_of(start: Start) -> Guard {
     match start {
-        Start::First(g) => g,
+        Start::First(g, _) => g,
         Start::Handed => panic!("handed over"),
         Start::Unreachable(e) => panic!("unreachable: {e}"),
     }
@@ -451,8 +451,8 @@ fn a_launch_rechecks_the_lock_when_the_previous_mailbox_is_released() {
     });
     let result = start_within(&previous, &[], Duration::from_secs(2));
     other.join().unwrap();
-    let started = matches!(&result, Start::First(_));
-    if let Start::First(guard) = result {
+    let started = matches!(&result, Start::First(..));
+    if let Start::First(guard, _) = result {
         guard.close();
     }
     let _ = std::fs::remove_dir_all(previous.parent().unwrap());
@@ -483,4 +483,45 @@ fn reopening_the_retained_mailbox_through_a_link_reuses_its_lock() {
     guard.close();
     drop((claimer, guard));
     let _ = std::fs::remove_dir_all(previous.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_uses_the_same_resolved_mailbox_for_the_lock_and_endpoint() {
+    let mailbox = temp_mailbox("startup-target");
+    std::fs::create_dir_all(mailbox.parent().unwrap()).unwrap();
+    std::fs::write(&mailbox, b"").unwrap();
+    let alias = mailbox.with_file_name("alias.mailcraft");
+    std::os::unix::fs::symlink(&mailbox, &alias).unwrap();
+
+    let target = StartupTarget::new(&alias);
+    let expected = std::fs::canonicalize(&mailbox).unwrap();
+    std::fs::remove_dir_all(mailbox.parent().unwrap()).unwrap();
+    assert_eq!(target.mailbox, expected, "startup must retain the resolved target");
+    assert_eq!(target.info, beside(&expected, "instance"));
+}
+
+#[test]
+fn startup_does_not_replay_arguments_when_acknowledgement_is_lost() {
+    let mailbox = temp_mailbox("lost-handoff-answer");
+    std::fs::create_dir_all(mailbox.parent().unwrap()).unwrap();
+    let held = lock(&mailbox).unwrap().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let info = beside(&mailbox, "instance");
+    write_key_file(&info, &json!({"port": listener.local_addr().unwrap().port(), "key": "synthetic-test-key"}).to_string()).unwrap();
+    let previous = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let accepted = read_line(&stream).is_some();
+        std::fs::remove_file(info).unwrap();
+        drop(held);
+        drop(stream);
+        accepted
+    });
+    let result = start_within(&mailbox, &["mailto:avery@example.org".into()], Duration::from_secs(2));
+    assert!(previous.join().unwrap(), "the previous window received the launch arguments");
+    let stopped = matches!(&result, Start::Unreachable(_));
+    drop(result);
+    let _ = std::fs::remove_dir_all(mailbox.parent().unwrap());
+    assert!(stopped, "a launch whose delivery is uncertain must not process the arguments again");
 }

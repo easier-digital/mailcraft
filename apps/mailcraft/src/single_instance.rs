@@ -67,7 +67,7 @@ const REACH: Duration = Duration::from_secs(8);
 /// What starting found.
 pub enum Start {
     /// Nobody else has this mailbox open: carry on, and keep the guard for as long as it is open.
-    First(Guard),
+    First(Guard, PathBuf),
     /// Another MailCraft has it open and took what this one was started with: exit.
     Handed,
     /// Another MailCraft has it open and could not be reached: say so and exit.
@@ -237,17 +237,31 @@ pub fn start(mailbox: &Path, args: &[String]) -> Start {
     start_within(mailbox, args, REACH)
 }
 
+struct StartupTarget {
+    mailbox: PathBuf,
+    info: PathBuf,
+}
+
+impl StartupTarget {
+    fn new(mailbox: &Path) -> Self {
+        let mailbox = resolved(mailbox);
+        let mailbox = std::fs::canonicalize(&mailbox).or_else(|_| std::path::absolute(&mailbox)).unwrap_or(mailbox);
+        Self { info: beside(&mailbox, "instance"), mailbox }
+    }
+}
+
 pub(crate) fn start_within(mailbox: &Path, args: &[String], reach: Duration) -> Start {
-    let (lock_path, info_path) = (lock_path(mailbox), beside(&resolved(mailbox), "instance"));
+    let target = StartupTarget::new(mailbox);
+    let lock_path = lock_path(&target.mailbox);
     if let Some(dir) = lock_path.parent() {
         let _ = mailcraft_engine::store::create_private_dir_all(dir);
     }
-    match lock(mailbox) {
-        Ok(Some(lock)) => Start::First(first(mailbox, lock, info_path)),
-        Err(Taken) => hand_over(mailbox, &info_path, args, reach),
+    match lock(&target.mailbox) {
+        Ok(Some(lock)) => Start::First(first(&target.mailbox, lock, target.info), target.mailbox),
+        Err(Taken) => hand_over(target, args, reach),
         // Nowhere to keep a lock, or a file system without them: start as if alone, as before there
         // was a guard.
-        Ok(None) => Start::First(unguarded(Some(mailbox))),
+        Ok(None) => Start::First(unguarded(Some(&target.mailbox)), target.mailbox),
     }
 }
 
@@ -417,19 +431,23 @@ fn whole(arg: &str) -> String {
     std::path::absolute(arg).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| arg.to_string())
 }
 
-/// Give `args` to the instance `info_path` tells of, trying for as long as `reach`.
-fn hand_over(mailbox: &Path, info_path: &Path, args: &[String], reach: Duration) -> Start {
+/// Give `args` to the instance `target` names, trying for as long as `reach`.
+fn hand_over(target: StartupTarget, args: &[String], reach: Duration) -> Start {
     let args: Vec<String> = args.iter().map(|a| whole(a)).collect();
     let until = Instant::now() + reach;
     let mut why;
     loop {
-        match try_hand_over(info_path, &args) {
+        let mut delivery_uncertain = false;
+        match try_hand_over(&target.info, &args, &mut delivery_uncertain) {
             Ok(()) => return Start::Handed,
+            // The first window may already have queued the request. A free lock cannot tell
+            // us whether it did, so neither send the request again nor process it here.
+            Err(e) if delivery_uncertain => return Start::Unreachable(format!("handover delivery could not be confirmed: {e}")),
             Err(e) => why = e,
         }
         // The previous window may have released the mailbox while we were trying to reach it.
-        if let Ok(Some(acquired)) = lock(mailbox) {
-            return Start::First(first(mailbox, acquired, info_path.to_path_buf()));
+        if let Ok(Some(acquired)) = lock(&target.mailbox) {
+            return Start::First(first(&target.mailbox, acquired, target.info), target.mailbox);
         }
         if Instant::now() >= until {
             return Start::Unreachable(why);
@@ -438,7 +456,7 @@ fn hand_over(mailbox: &Path, info_path: &Path, args: &[String], reach: Duration)
     }
 }
 
-fn try_hand_over(info_path: &Path, args: &[String]) -> Result<(), String> {
+fn try_hand_over(info_path: &Path, args: &[String], delivery_uncertain: &mut bool) -> Result<(), String> {
     let info = std::fs::read(info_path).map_err(|e| format!("{}: {e}", info_path.display()))?;
     let info: Value = serde_json::from_slice(&info).map_err(|e| format!("{}: {e}", info_path.display()))?;
     let port = info.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).filter(|p| *p != 0).ok_or("no port")?;
@@ -446,9 +464,17 @@ fn try_hand_over(info_path: &Path, args: &[String]) -> Result<(), String> {
     let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), ANSWER).map_err(|e| format!("127.0.0.1:{port}: {e}"))?;
     let _ = stream.set_read_timeout(Some(ANSWER));
     let _ = stream.set_write_timeout(Some(ANSWER));
+    *delivery_uncertain = true;
     writeln!(stream, "{}", json!({"key": key, "open": args})).map_err(|e| e.to_string())?;
     let answer = read_line(&stream).and_then(|line| serde_json::from_str::<Value>(&line).ok()).ok_or("no answer")?;
-    if answer.get("ok").and_then(Value::as_bool) == Some(true) { Ok(()) } else { Err("it refused".to_string()) }
+    match answer.get("ok").and_then(Value::as_bool) {
+        Some(true) => Ok(()),
+        Some(false) => {
+            *delivery_uncertain = false;
+            Err("it refused".to_string())
+        }
+        None => Err("invalid handover acknowledgement".to_string()),
+    }
 }
 
 #[cfg(test)]

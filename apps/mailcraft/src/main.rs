@@ -1985,7 +1985,11 @@ fn main() -> eframe::Result {
     let kept = if sample { None } else { mailbox_path.clone().or_else(|| default_mailbox_path().filter(|_| prefs_enabled())) };
     let guard = match kept {
         Some(path) => match single_instance::start(&path, &files) {
-            single_instance::Start::First(guard) => Some(guard),
+            single_instance::Start::First(guard, path) => {
+                // Open the same target that startup locked, including on a later unlock attempt.
+                mailbox_path = Some(path);
+                Some(guard)
+            }
             single_instance::Start::Handed => return Ok(()),
             single_instance::Start::Unreachable(why) => {
                 log::error!("MailCraft already has {} open and can't be reached: {why}", path.display());
